@@ -171,7 +171,7 @@ def start(n, brief, harness, detach, dry):
         brief_sha256=digest(record / 'brief.md'), prompt_sha256=digest(record / 'prompt.md'),
         dispatched_by=dict(agent=os.environ.get('ARH_LEASE_AGENT', ''), user=os.environ.get('USER', ''),
                            session=os.environ.get('ARH_SESSION') or None),
-        started=now(), state='running'))
+        started=now(), state='running', path=os.environ.get('PATH', '')))
     lease.take(directory, f'dispatched to {harness} (dispatch {seq})',
                dict(agent=harness, user=os.environ.get('USER', 'unknown'), host=socket.gethostname(), session=session))
     if detach:
@@ -361,11 +361,14 @@ def run_controller(n, record, run, harness, k, preamble):
 
 def next_harness(harn, primary, limited, clock):
     """The controller harness to continue on, and when: (harness, epoch). With dispatch_on_limit =
-    fallback, the first of the primary and iteration_controller_fallback that is not at its limit
-    goes at once; when both are, the one whose limit lifts first goes then."""
-    fallback = harn.get('iteration_controller_fallback', '')
-    candidates = [primary] + ([fallback] if harn.get('dispatch_on_limit', 'fallback') == 'fallback'
-                              and fallback and fallback != primary else [])
+    fallback, the first of the primary, iteration_controller and iteration_controller_fallback that
+    is not at its limit goes at once; when all are, the one whose limit lifts first goes then. A
+    dispatch running on the fallback falls back to the controller (field feedback 2026-11-30)."""
+    candidates = [primary]
+    if harn.get('dispatch_on_limit', 'fallback') == 'fallback':
+        for other in (harn.get('iteration_controller', ''), harn.get('iteration_controller_fallback', '')):
+            if other and other not in candidates:
+                candidates.append(other)
     margin = int(harn.get('dispatch_limit_margin') or 300)
     return min(((h, limited.get(h, 0) + (margin if limited.get(h) else 0)) for h in candidates),
                key=lambda c: max(c[1], clock))
@@ -416,6 +419,8 @@ def supervise(n, seq):
     harn = harness_config(directory)
     record = directory / 'metadata/dispatch' / seq
     run = load(record / 'run.json')
+    # The PATH the dispatch started with: a supervisor restarted from cron has cron's (field feedback 2026-11-30).
+    os.environ['PATH'] = run.get('path') or os.environ.get('PATH', '')
     on_limit = harn.get('dispatch_on_limit', 'fallback')
     budget = int(harn.get('dispatch_max_resumes') or 6)
     restarts = run.setdefault('restarts', [])
@@ -491,7 +496,9 @@ def supervise(n, seq):
         locks.release(directory / '.dispatch-lock')
     except OSError:
         pass
-    message = (f"iteration {n}: controller exited {rc}; outcome {summary.get('outcome') or 'not reported'}"
+    message = (f"iteration {n}: controller exited {rc}"
+               f"{' (its command was not found: is the harness on the PATH in run.json?)' if rc == 127 else ''}; "
+               f"outcome {summary.get('outcome') or 'not reported'}"
                f"{f', after {len(restarts)} restart(s)' if restarts else ''} (metadata/dispatch/{seq})")
     print(message, file=sys.stderr)
     notify(os.environ['ARH_ROOT'], 'controller-ended', n, message)
@@ -499,10 +506,14 @@ def supervise(n, seq):
 
 
 def note(n, text, session):
-    """Record a restart with arh note, as the dispatch's own session (it holds the lease)."""
-    subprocess.run([str(Path(os.environ['ARH_HOME']) / 'bin/arh'), 'note', '-n', str(n), text],
-                   env=dict(os.environ, ARH_PROJECT=os.environ['ARH_ROOT'], ARH_SESSION=session, ARH_DISPATCH=str(n)),
-                   capture_output=True, timeout=120)
+    """Record a restart with arh note, as the dispatch's own session (it holds the lease). A note that
+    fails or times out is reported, not raised: the supervisor outlives it (field feedback 2026-11-30)."""
+    try:
+        subprocess.run([str(Path(os.environ['ARH_HOME']) / 'bin/arh'), 'note', '-n', str(n), text],
+                       env=dict(os.environ, ARH_PROJECT=os.environ['ARH_ROOT'], ARH_SESSION=session,
+                                ARH_DISPATCH=str(n)), capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f'arh: could not record a note for iteration {n} ({error}): {text}', file=sys.stderr)
 
 
 def tick():

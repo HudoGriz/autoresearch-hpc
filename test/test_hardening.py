@@ -630,6 +630,10 @@ sys.exit(r.returncode)
         harn = {'iteration_controller_fallback': 'b', 'dispatch_limit_margin': '0'}
         self.assertEqual(dispatch.next_harness(dict(harn, dispatch_on_limit='fallback'), 'a', {'a': 500}, 100), ('b', 0))
         self.assertEqual(dispatch.next_harness(dict(harn, dispatch_on_limit='wait'), 'a', {'a': 500}, 100), ('a', 500))
+        # A dispatch running on the fallback falls back to the configured controller (2026-11-30).
+        harn = dict(harn, iteration_controller='c', dispatch_on_limit='fallback')
+        self.assertEqual(dispatch.next_harness(harn, 'b', {'b': 500}, 100), ('c', 0))
+        self.assertEqual(dispatch.next_harness(harn, 'b', {'b': 500, 'c': 300}, 100), ('c', 300))
 
     def test_gate_rules_checks_a_reports_numbers_before_review(self):
         # The number check runs with the standing rules, before a review binds the report (#153).
@@ -663,10 +667,16 @@ sys.exit(r.returncode)
                          'the permuted control failed')
 
     def test_tick_restarts_a_dispatch_whose_supervisor_died(self):
-        n, it, brief = self.dispatch_config()
+        # The harness CLI is on the dispatching shell's PATH only; tick runs from cron with a bare one (2026-11-30).
+        tools = self.root / 'user-bin'; tools.mkdir(); (tools / 'ctl-python').symlink_to(sys.executable)
+        n, it, brief = self.dispatch_config(f'harness_ctlp_family = openai\n'
+                                            f'harness_ctlp_cmd = ctl-python "{self.root}/controller.py" {{prompt}}\n')
         release = self.root / 'release'
         self.env['WAIT_FOR'] = str(release)
-        self.call('dispatch', '-n', n, '--brief', str(brief), '--detach')
+        cron_path = self.env['PATH']
+        self.env['PATH'] = f"{tools}:{cron_path}"
+        self.call('dispatch', '-n', n, '--brief', str(brief), '--detach', '--harness', 'ctlp')
+        self.env['PATH'] = cron_path
         owner = json.loads((it / '.dispatch-lock/owner.json').read_text())
         time.sleep(1)
         os.killpg(owner['pid'], signal.SIGKILL)       # the supervisor and its controller, as in a reboot

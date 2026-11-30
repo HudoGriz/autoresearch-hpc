@@ -76,6 +76,14 @@ ARH states what must hold and leaves the means to maintained tools.
   check stats each file once instead of three times. On iteration 94 (549k files), measured
   read-only: the number check went from 35 minutes to 2.3, the JSON scan from 22 minutes to 37
   seconds, with the same output (field feedback, 2026-11-10).
+- Dispatch supervisor (field feedback, 2026-11-30):
+  - A dispatch running on its fallback harness falls back to the configured
+    `iteration_controller` at its limit. It used to keep probing the one harness, because the
+    fallback was the harness it ran on.
+  - A supervisor restarted by `arh dispatch tick` uses the PATH the dispatch started with (in
+    `run.json`). Under cron the harness CLI was not found, and the dispatch ended with exit 127;
+    that exit is now named in the end message.
+  - A restart note that times out no longer crashes the supervisor.
 - **Documented modules instead of ARH code**:
   - Nextflow lineage and nf-prov RO-Crate receipts, as a `nextflow.config` snippet. The ARH
     receipt stays, since Nextflow cannot see the plan or the image digest.
