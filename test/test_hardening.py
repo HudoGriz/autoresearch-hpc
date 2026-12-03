@@ -534,6 +534,51 @@ sys.exit(r.returncode)
         run = json.loads((it / 'metadata/dispatch/001/run.json').read_text())
         self.assertEqual((run['exit_code'], run['restarts']), (1, []))
 
+    def test_stop_ends_a_dispatched_controller_and_records_it(self):
+        # arh stop ended the supervisor; its claude -p controller ran on under init and status said
+        # running (field feedback 2026-12-03).
+        n, it, brief = self.dispatch_config()
+        self.env['WAIT_FOR'] = str(self.root / 'never')
+
+        def controller_of(it):
+            lock = it / '.dispatch-lock/owner.json'
+            for _ in range(100):
+                pid = json.loads(lock.read_text()).get('controller_pid')
+                if pid:
+                    return pid
+                time.sleep(0.2)
+            self.fail('no controller started')
+
+        def gone(pid):
+            for _ in range(100):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return True
+                time.sleep(0.1)
+            return False
+        self.call('dispatch', '-n', n, '--brief', str(brief), '--detach')
+        pid = controller_of(it)
+        self.assertIn('sent SIGTERM', self.call('stop', '-n', n).stdout)
+        self.assertTrue(gone(pid))
+        for _ in range(50):
+            if json.loads((it / 'metadata/dispatch/001/run.json').read_text())['state'] == 'stopped':
+                break
+            time.sleep(0.1)
+        self.assertEqual(json.loads((it / 'metadata/dispatch/001/run.json').read_text())['state'], 'stopped')
+        self.assertIn('stopped', self.call('dispatch', 'status', '-n', n).stdout)
+        self.assertIn('nothing to restart', self.call('dispatch', 'tick').stdout)
+        # A controller that outlived its supervisor is stopped by its own pid.
+        m = self.call('claim', '-t', 'another dispatched iteration').stdout.split()[0]
+        it2 = self.root / f'iterations/iteration{m}'
+        self.call('dispatch', '-n', m, '--brief', str(brief), '--detach')
+        pid = controller_of(it2)
+        os.kill(json.loads((it2 / '.dispatch-lock/owner.json').read_text())['pid'], signal.SIGKILL)
+        self.assertIn(f'controller, pid {pid}', self.call('stop', '-n', m).stdout)
+        self.assertTrue(gone(pid))
+        self.assertEqual(json.loads((it2 / 'metadata/dispatch/001/run.json').read_text())['state'], 'stopped')
+        self.assertIn('nothing to restart', self.call('dispatch', 'tick').stdout)
+
     def test_tick_leaves_a_controller_whose_supervisor_died(self):
         n, it, brief = self.dispatch_config()
         release = self.root / 'release'

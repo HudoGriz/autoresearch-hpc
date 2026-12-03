@@ -84,6 +84,11 @@ ARH states what must hold and leaves the means to maintained tools.
     `run.json`). Under cron the harness CLI was not found, and the dispatch ended with exit 127;
     that exit is now named in the end message.
   - A restart note that times out no longer crashes the supervisor.
+- `arh stop` ends a dispatched controller, not only its supervisor (field feedback, 2026-12-03).
+  The supervisor stops its controller's process group on SIGTERM and records the dispatch as
+  `stopped`, which `arh dispatch status` shows and `tick` does not restart. A controller that
+  outlived an earlier supervisor is signalled by its recorded pid, once its environment shows it is
+  still that dispatch's controller.
 - **Documented modules instead of ARH code**:
   - Nextflow lineage and nf-prov RO-Crate receipts, as a `nextflow.config` snippet. The ARH
     receipt stays, since Nextflow cannot see the plan or the image digest.

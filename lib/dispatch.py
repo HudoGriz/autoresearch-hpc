@@ -43,6 +43,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -429,6 +430,23 @@ def supervise(n, seq):
     preamble = resume_preamble(restarts[-1]['reason'], restarts[-1]['time'], n, record, harn) if restarts else ''
     k = len(restarts)
     run['features'] = ['park']                    # what this supervisor's code supports (park checks it)
+
+    def stopped(signum, frame):
+        # arh stop (SIGTERM): the controller and what it started go too, and the record says so. The
+        # controller used to outlive its supervisor, reparented to init (field feedback 2026-12-03).
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if os.getpgid(0) == os.getpid():          # detached: this group is the supervisor's own
+            os.killpg(0, signal.SIGTERM)
+        run.update(state='stopped', finished=now())
+        run.pop('paused_until', None)
+        save(record / 'run.json', run)
+        try:
+            locks.release(directory / '.dispatch-lock')
+        except OSError:
+            pass
+        note(n, f'dispatch {seq}: stopped (arh stop); the controller was ended', run['session'])
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, stopped)
     while True:
         # A parked controller (or a supervisor that tick restarted while parked) sleeps here, with no model.
         park = load(record / 'parked.json')
@@ -626,7 +644,8 @@ def status(number=None):
             run, summary = load(record / 'run.json'), load(record / 'summary.json')
             running = live is not None and live.get('dispatch') == record.name
             state = (run['state'] if running and run.get('state') in ('paused', 'parked') else 'running') if running else (
-                f"exited {run.get('exit_code')}" if run.get('state') == 'finished' else 'interrupted')
+                f"exited {run.get('exit_code')}" if run.get('state') == 'finished' else
+                'stopped' if run.get('state') == 'stopped' else 'interrupted')
             if running and run.get('paused_until'):
                 state += f" until {run['paused_until']}"
             outcome = (summary.get('outcome') or '-') + ('!' if summary.get('flag') else '')

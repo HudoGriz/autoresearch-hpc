@@ -37,6 +37,16 @@ def signal_lock(lock, what):
     return f"{what}: sent SIGTERM to pid {record['pid']}"
 
 
+def dispatched_to(pid, directory):
+    """Whether PID is still a controller dispatched to DIRECTORY (its environment says so), not a later
+    process that reuses the number."""
+    try:
+        env = Path(f'/proc/{int(pid)}/environ').read_bytes().split(b'\0')
+    except (OSError, ValueError):
+        return False
+    return f'ARH_DISPATCH={directory.name[9:]}'.encode() in env
+
+
 def noted_jobs(directory):
     notes = directory / 'metadata/notes.jsonl'
     out = set()
@@ -64,9 +74,26 @@ def main(iterations, verifications, scheduler, jobs, only=None):
                 done.append(said)
         # A controller stopping its own runs must not stop itself (field feedback #147).
         if (d / '.dispatch-lock').is_dir() and not held_by_caller(d / '.dispatch-lock', d):
+            holder = owner(d / '.dispatch-lock') or {}
+            controller = holder.get('controller_pid')
             said = signal_lock(d / '.dispatch-lock', f'{label}: dispatched controller')
             if said:
                 done.append(said)
+            # The supervisor ends its controller's group; a controller that outlived an earlier supervisor
+            # is not in it (field feedback 2026-12-03).
+            if controller and dispatched_to(controller, d):
+                try:
+                    os.kill(int(controller), signal.SIGTERM)
+                    done.append(f'{label}: sent SIGTERM to the controller, pid {controller}')
+                except (ValueError, ProcessLookupError, PermissionError):
+                    pass
+                # With no supervisor to record it, the stop is recorded here, so tick does not restart it.
+                run = d / 'metadata/dispatch' / str(holder.get('dispatch')) / 'run.json'
+                if not (said and 'sent SIGTERM' in said) and run.is_file():
+                    record = json.loads(run.read_text())
+                    if record.get('state') in ('running', 'paused', 'parked'):
+                        record.update(state='stopped', finished=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+                        run.write_text(json.dumps(record, indent=2) + '\n')
         if jobs == '1':
             ids = sorted(noted_jobs(d))
             if ids and scheduler == 'slurm':
