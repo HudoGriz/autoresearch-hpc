@@ -3,8 +3,7 @@
 
 With `orchestration = per-iteration` in harnesses.md, the operator talks to a main controller that
 plans questions and reads summaries, and each iteration gets a fresh controller session that
-pre-declares, calls executors (arh delegate) and validators (arh ask), and reports back. The
-controller is started through the configured harness command template, so any agent CLI (Claude
+pre-declares, does the work, has it reviewed (arh ask) and reports back. The controller is started through the configured harness command template, so any agent CLI (Claude
 Code, Codex, OpenCode or any other) can be one; `dispatch_launcher` can put it
 under the site scheduler. ARH keeps only what is protocol-specific:
 
@@ -44,6 +43,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -172,7 +172,7 @@ def start(n, brief, harness, detach, dry):
         brief_sha256=digest(record / 'brief.md'), prompt_sha256=digest(record / 'prompt.md'),
         dispatched_by=dict(agent=os.environ.get('ARH_LEASE_AGENT', ''), user=os.environ.get('USER', ''),
                            session=os.environ.get('ARH_SESSION') or None),
-        started=now(), state='running'))
+        started=now(), state='running', path=os.environ.get('PATH', '')))
     lease.take(directory, f'dispatched to {harness} (dispatch {seq})',
                dict(agent=harness, user=os.environ.get('USER', 'unknown'), host=socket.gethostname(), session=session))
     if detach:
@@ -362,11 +362,14 @@ def run_controller(n, record, run, harness, k, preamble):
 
 def next_harness(harn, primary, limited, clock):
     """The controller harness to continue on, and when: (harness, epoch). With dispatch_on_limit =
-    fallback, the first of the primary and iteration_controller_fallback that is not at its limit
-    goes at once; when both are, the one whose limit lifts first goes then."""
-    fallback = harn.get('iteration_controller_fallback', '')
-    candidates = [primary] + ([fallback] if harn.get('dispatch_on_limit', 'fallback') == 'fallback'
-                              and fallback and fallback != primary else [])
+    fallback, the first of the primary, iteration_controller and iteration_controller_fallback that
+    is not at its limit goes at once; when all are, the one whose limit lifts first goes then. A
+    dispatch running on the fallback falls back to the controller (field feedback 2026-11-30)."""
+    candidates = [primary]
+    if harn.get('dispatch_on_limit', 'fallback') == 'fallback':
+        for other in (harn.get('iteration_controller', ''), harn.get('iteration_controller_fallback', '')):
+            if other and other not in candidates:
+                candidates.append(other)
     margin = int(harn.get('dispatch_limit_margin') or 300)
     return min(((h, limited.get(h, 0) + (margin if limited.get(h) else 0)) for h in candidates),
                key=lambda c: max(c[1], clock))
@@ -417,6 +420,8 @@ def supervise(n, seq):
     harn = harness_config(directory)
     record = directory / 'metadata/dispatch' / seq
     run = load(record / 'run.json')
+    # The PATH the dispatch started with: a supervisor restarted from cron has cron's (field feedback 2026-11-30).
+    os.environ['PATH'] = run.get('path') or os.environ.get('PATH', '')
     on_limit = harn.get('dispatch_on_limit', 'fallback')
     budget = int(harn.get('dispatch_max_resumes') or 6)
     restarts = run.setdefault('restarts', [])
@@ -425,6 +430,23 @@ def supervise(n, seq):
     preamble = resume_preamble(restarts[-1]['reason'], restarts[-1]['time'], n, record, harn) if restarts else ''
     k = len(restarts)
     run['features'] = ['park']                    # what this supervisor's code supports (park checks it)
+
+    def stopped(signum, frame):
+        # arh stop (SIGTERM): the controller and what it started go too, and the record says so. The
+        # controller used to outlive its supervisor, reparented to init (field feedback 2026-12-03).
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if os.getpgid(0) == os.getpid():          # detached: this group is the supervisor's own
+            os.killpg(0, signal.SIGTERM)
+        run.update(state='stopped', finished=now())
+        run.pop('paused_until', None)
+        save(record / 'run.json', run)
+        try:
+            locks.release(directory / '.dispatch-lock')
+        except OSError:
+            pass
+        note(n, f'dispatch {seq}: stopped (arh stop); the controller was ended', run['session'])
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, stopped)
     while True:
         # A parked controller (or a supervisor that tick restarted while parked) sleeps here, with no model.
         park = load(record / 'parked.json')
@@ -492,7 +514,9 @@ def supervise(n, seq):
         locks.release(directory / '.dispatch-lock')
     except OSError:
         pass
-    message = (f"iteration {n}: controller exited {rc}; outcome {summary.get('outcome') or 'not reported'}"
+    message = (f"iteration {n}: controller exited {rc}"
+               f"{' (its command was not found: is the harness on the PATH in run.json?)' if rc == 127 else ''}; "
+               f"outcome {summary.get('outcome') or 'not reported'}"
                f"{f', after {len(restarts)} restart(s)' if restarts else ''} (metadata/dispatch/{seq})")
     print(message, file=sys.stderr)
     notify(os.environ['ARH_ROOT'], 'controller-ended', n, message)
@@ -500,10 +524,14 @@ def supervise(n, seq):
 
 
 def note(n, text, session):
-    """Record a restart with arh note, as the dispatch's own session (it holds the lease)."""
-    subprocess.run([str(Path(os.environ['ARH_HOME']) / 'bin/arh'), 'note', '-n', str(n), text],
-                   env=dict(os.environ, ARH_PROJECT=os.environ['ARH_ROOT'], ARH_SESSION=session, ARH_DISPATCH=str(n)),
-                   capture_output=True, timeout=120)
+    """Record a restart with arh note, as the dispatch's own session (it holds the lease). A note that
+    fails or times out is reported, not raised: the supervisor outlives it (field feedback 2026-11-30)."""
+    try:
+        subprocess.run([str(Path(os.environ['ARH_HOME']) / 'bin/arh'), 'note', '-n', str(n), text],
+                       env=dict(os.environ, ARH_PROJECT=os.environ['ARH_ROOT'], ARH_SESSION=session,
+                                ARH_DISPATCH=str(n)), capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f'arh: could not record a note for iteration {n} ({error}): {text}', file=sys.stderr)
 
 
 def tick():
@@ -616,7 +644,8 @@ def status(number=None):
             run, summary = load(record / 'run.json'), load(record / 'summary.json')
             running = live is not None and live.get('dispatch') == record.name
             state = (run['state'] if running and run.get('state') in ('paused', 'parked') else 'running') if running else (
-                f"exited {run.get('exit_code')}" if run.get('state') == 'finished' else 'interrupted')
+                f"exited {run.get('exit_code')}" if run.get('state') == 'finished' else
+                'stopped' if run.get('state') == 'stopped' else 'interrupted')
             if running and run.get('paused_until'):
                 state += f" until {run['paused_until']}"
             outcome = (summary.get('outcome') or '-') + ('!' if summary.get('flag') else '')
